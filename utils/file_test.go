@@ -15,13 +15,31 @@
 package utils
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
+func dirEntryNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) = %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
 func TestSaferWriteFile(t *testing.T) {
-	f := filepath.Join(t.TempDir(), "file")
+	dir := t.TempDir()
+	f := filepath.Join(dir, "file")
 	want := "test-data"
 
 	if err := SaferWriteFile([]byte(want), f, 0644); err != nil {
@@ -41,8 +59,87 @@ func TestSaferWriteFile(t *testing.T) {
 		t.Errorf("os.Stat(%s) failed unexpectedly with err: %+v", f, err)
 	}
 
-	if i.Mode().Perm() != 0o644 {
+	if runtime.GOOS != "windows" && i.Mode().Perm() != 0o644 {
 		t.Errorf("SaferWriteFile(%s) set incorrect permissions, os.Stat(%s) = %o, want %o", f, f, i.Mode().Perm(), 0o644)
+	}
+
+	if diff := cmp.Diff([]string{"file"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", f, dir, diff)
+	}
+}
+
+func TestSaferWriteFileOverwritesExisting(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "file")
+	if err := os.WriteFile(f, []byte("old-data"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", f, err)
+	}
+
+	want := "new-data"
+	if err := SaferWriteFile([]byte(want), f, 0644); err != nil {
+		t.Fatalf("SaferWriteFile(%q) = %v, want nil", f, err)
+	}
+
+	got, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", f, err)
+	}
+	if string(got) != want {
+		t.Errorf("os.ReadFile(%q) = %q, want %q", f, got, want)
+	}
+
+	info, err := os.Stat(f)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) = %v", f, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0644 {
+		t.Errorf("os.Stat(%q).Mode().Perm() = %o, want %o", f, info.Mode().Perm(), 0o644)
+	}
+
+	if diff := cmp.Diff([]string{"file"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", f, dir, diff)
+	}
+}
+
+func TestSaferWriteFileMkdirError(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("file"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", blocker, err)
+	}
+
+	target := filepath.Join(blocker, "target")
+	if err := SaferWriteFile([]byte("data"), target, 0600); err == nil {
+		t.Fatalf("SaferWriteFile(%q) = nil, want mkdir error", target)
+	}
+}
+
+func TestSaferWriteFileCreateTempError(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bad\x00name")
+	if err := SaferWriteFile([]byte("data"), target, 0600); err == nil {
+		t.Fatalf("SaferWriteFile(%q) = nil, want create temp error", target)
+	}
+
+	if gotNames := dirEntryNames(t, dir); len(gotNames) != 0 {
+		t.Errorf("SaferWriteFile(%q) left entries %v in %q, want empty", target, gotNames, dir)
+	}
+}
+
+func TestSaferWriteFileCleansUpTempOnRenameError(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "target")
+	if err := os.Mkdir(blocker, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", blocker, err)
+	}
+
+	err := SaferWriteFile([]byte("data"), blocker, 0600)
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) {
+		t.Fatalf("SaferWriteFile(%q) = %v, want *os.LinkError", blocker, err)
+	}
+
+	if diff := cmp.Diff([]string{"target"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", blocker, dir, diff)
 	}
 }
 
