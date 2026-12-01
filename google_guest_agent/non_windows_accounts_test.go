@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,6 +226,62 @@ func TestIsAllowedAuthorizedKeysOwner(t *testing.T) {
 			wantUID:  1001,
 			want:     false,
 		},
+		{
+			name:     "user_owned_group_writable_0660_rejected",
+			fileUID:  1001,
+			fileMode: 0660,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "user_owned_world_writable_0666_rejected",
+			fileUID:  1001,
+			fileMode: 0666,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "root_owned_group_writable_0664_rejected",
+			fileUID:  0,
+			fileMode: 0664,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "root_owned_world_writable_0666_rejected",
+			fileUID:  0,
+			fileMode: 0666,
+			wantUID:  0,
+			want:     false,
+		},
+		{
+			name:     "negative_uid_user_owned_rejected",
+			fileUID:  1001,
+			fileMode: 0600,
+			wantUID:  -1,
+			want:     false,
+		},
+		{
+			name:     "negative_uid_root_secret_rejected",
+			fileUID:  0,
+			fileMode: 0600,
+			wantUID:  -1,
+			want:     false,
+		},
+		{
+			name:     "negative_uid_root_world_readable_rejected",
+			fileUID:  0,
+			fileMode: 0644,
+			wantUID:  -1,
+			want:     false,
+		},
+		{
+			name:     "uid_uint32_truncation_rejected",
+			fileUID:  1,
+			fileMode: 0600,
+			wantUID:  (1 << 32) + 1,
+			want:     false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -290,7 +347,7 @@ func TestWriteAuthorizedKeysFilePreservesUserKeys(t *testing.T) {
 	if err := os.WriteFile(akPath, []byte(initial), 0600); err != nil {
 		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
 	}
-	pw := &passwdEntry{Username: "alice", UID: -1, GID: -1, HomeDir: homeDir}
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
 
 	updated, err := writeAuthorizedKeysFile(pw, []string{"ssh-ed25519 SHORT"}, testGoogleComment)
 	if err != nil {
@@ -400,7 +457,7 @@ func TestWriteAuthorizedKeysFileEmptyKeysStripsGoogleKeys(t *testing.T) {
 		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
 	}
 
-	pw := &passwdEntry{Username: "alice", UID: -1, GID: -1, HomeDir: homeDir}
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
 	updated, err := writeAuthorizedKeysFile(pw, nil, testGoogleComment)
 	if err != nil {
 		t.Fatalf("writeAuthorizedKeysFile(%q, nil) = %v, want nil", homeDir, err)
@@ -457,11 +514,142 @@ func TestWriteAuthorizedKeysFileRejectsSymlinkFile(t *testing.T) {
 	}
 }
 
-func TestWriteAuthorizedKeysFileRejectsSymlinkSSHDir(t *testing.T) {
+func TestWriteAuthorizedKeysFileRemovesTempFileOnChownFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping non-root chown failure test when running as root")
+	}
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: 0, GID: 0, HomeDir: homeDir}
+	if _, err := writeAuthorizedKeysFile(pw, []string{"ssh-ed25519 AAAA key1"}, testGoogleComment); err == nil {
+		t.Fatalf("writeAuthorizedKeysFile() = nil, want error on temp-file chown failure")
+	}
+	entries, err := os.ReadDir(sshDir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) = %v", sshDir, err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("writeAuthorizedKeysFile() left %d entries in %q, want 0", len(entries), sshDir)
+	}
+}
+
+func TestWriteAuthorizedKeysFileRejectsRegularFileSSHDir(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	if err := os.Mkdir(homeDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", homeDir, err)
+	}
+	sshFile := filepath.Join(homeDir, ".ssh")
+	if err := os.WriteFile(sshFile, []byte("not-a-dir"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", sshFile, err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: -1, GID: -1, HomeDir: homeDir}
+	if _, err := writeAuthorizedKeysFile(pw, []string{"ssh-ed25519 AAAA key1"}, testGoogleComment); err == nil {
+		t.Fatalf("writeAuthorizedKeysFile() = nil, want error for regular file at .ssh")
+	}
+	got, err := os.ReadFile(sshFile)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", sshFile, err)
+	}
+	if string(got) != "not-a-dir" {
+		t.Errorf("regular file at .ssh = %q, want %q", got, "not-a-dir")
+	}
+}
+
+func TestWriteAuthorizedKeysFileRejectsFIFOSSHDir(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	if err := os.Mkdir(homeDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", homeDir, err)
+	}
+	fifoPath := filepath.Join(homeDir, ".ssh")
+	if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatalf("unix.Mkfifo(%q) = %v", fifoPath, err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: -1, GID: -1, HomeDir: homeDir}
+	if _, err := writeAuthorizedKeysFile(pw, []string{"ssh-ed25519 AAAA key1"}, testGoogleComment); err == nil {
+		t.Fatalf("writeAuthorizedKeysFile() = nil, want immediate error for FIFO at .ssh")
+	}
+}
+
+func TestWriteAuthorizedKeysFileRotatesUserOwnedSymlinkSSHDir(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	realSSH := filepath.Join(homeDir, ".ssh_real")
+	if err := os.MkdirAll(realSSH, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", realSSH, err)
+	}
+	if err := os.WriteFile(filepath.Join(realSSH, "authorized_keys"), []byte("# Added by Google\nssh-ed25519 AAAA old\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile() = %v", err)
+	}
+	if err := os.Symlink(realSSH, filepath.Join(homeDir, ".ssh")); err != nil {
+		t.Fatalf("os.Symlink() = %v", err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
+	updated, err := writeAuthorizedKeysFileWithEnforce(pw, []string{"ssh-ed25519 AAAA new"}, testGoogleComment, true)
+	if err != nil {
+		t.Fatalf("writeAuthorizedKeysFileWithEnforce() = %v, want nil", err)
+	}
+	if !updated {
+		t.Errorf("writeAuthorizedKeysFileWithEnforce() updated = false, want true")
+	}
+	got, err := os.ReadFile(filepath.Join(realSSH, "authorized_keys"))
+	if err != nil {
+		t.Fatalf("os.ReadFile() = %v", err)
+	}
+	if strings.Contains(string(got), "old") || !strings.Contains(string(got), "new") {
+		t.Errorf("authorized_keys = %q, want old key replaced by new key", got)
+	}
+}
+
+func TestWriteAuthorizedKeysFileDeprovisionUserOwnedSymlinkSSHDir(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	realSSH := filepath.Join(homeDir, ".ssh_real")
+	if err := os.MkdirAll(realSSH, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", realSSH, err)
+	}
+	akPath := filepath.Join(realSSH, "authorized_keys")
+	if err := os.WriteFile(akPath, []byte("ssh-rsa MANUAL user@host\n# Added by Google\nssh-ed25519 AAAA old\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile() = %v", err)
+	}
+	sshLink := filepath.Join(homeDir, ".ssh")
+	if err := os.Symlink(realSSH, sshLink); err != nil {
+		t.Fatalf("os.Symlink() = %v", err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
+	updated, err := writeAuthorizedKeysFileWithEnforce(pw, nil, testGoogleComment, true)
+	if err != nil {
+		t.Fatalf("writeAuthorizedKeysFileWithEnforce(keys=nil) = %v, want nil", err)
+	}
+	if !updated {
+		t.Errorf("writeAuthorizedKeysFileWithEnforce(keys=nil) updated = false, want true")
+	}
+	got, err := os.ReadFile(akPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", akPath, err)
+	}
+	const want = "ssh-rsa MANUAL user@host\n"
+	if string(got) != want {
+		t.Errorf("authorized_keys = %q, want %q", got, want)
+	}
+	if _, err := os.Lstat(sshLink); err != nil {
+		t.Errorf("os.Lstat(%q) = %v, want symlink preserved", sshLink, err)
+	}
+}
+
+func TestWriteAuthorizedKeysFileRejectsUntrustedSymlinkSSHDirOnWrite(t *testing.T) {
 	base := t.TempDir()
 	victimDir := filepath.Join(base, "victim")
 	if err := os.Mkdir(victimDir, 0755); err != nil {
 		t.Fatalf("os.Mkdir(%q) = %v", victimDir, err)
+	}
+	if err := os.Chmod(victimDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q, 0777) = %v", victimDir, err)
 	}
 
 	homeDir := filepath.Join(base, "alice")
@@ -472,32 +660,106 @@ func TestWriteAuthorizedKeysFileRejectsSymlinkSSHDir(t *testing.T) {
 		t.Fatalf("os.Symlink() = %v", err)
 	}
 
-	pw := &passwdEntry{Username: "alice", UID: -1, GID: -1, HomeDir: homeDir}
-	if _, err := writeAuthorizedKeysFile(pw, []string{"ssh-ed25519 AAAA key1"}, testGoogleComment); err == nil {
-		t.Fatalf("writeAuthorizedKeysFile() = nil, want error for symlinked .ssh")
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
+	if _, err := writeAuthorizedKeysFileWithEnforce(pw, []string{"ssh-ed25519 AAAA key1"}, testGoogleComment, true); err == nil {
+		t.Fatalf("writeAuthorizedKeysFileWithEnforce() = nil, want error for untrusted symlinked .ssh")
 	}
-	if _, err := os.Lstat(filepath.Join(victimDir, "authorized_keys")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("victim authorized_keys Lstat err = %v, want os.ErrNotExist", err)
+	entries, err := os.ReadDir(victimDir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) = %v", victimDir, err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("victim directory has %d entries, want 0", len(entries))
 	}
 }
 
-func TestWriteAuthorizedKeysFileRejectsSymlinkHomeDir(t *testing.T) {
+func TestWriteAuthorizedKeysFileDeprovisionUnlinksUntrustedSymlinkSSHDir(t *testing.T) {
 	base := t.TempDir()
-	realDir := filepath.Join(base, "real")
-	if err := os.Mkdir(realDir, 0750); err != nil {
-		t.Fatalf("os.Mkdir(%q) = %v", realDir, err)
+	victimDir := filepath.Join(base, "victim")
+	if err := os.Mkdir(victimDir, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", victimDir, err)
 	}
-	symlinkHome := filepath.Join(base, "alice_link")
-	if err := os.Symlink(realDir, symlinkHome); err != nil {
+	if err := os.Chmod(victimDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q, 0777) = %v", victimDir, err)
+	}
+	victimFile := filepath.Join(victimDir, "authorized_keys")
+	if err := os.WriteFile(victimFile, []byte("DO_NOT_DELETE\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", victimFile, err)
+	}
+
+	homeDir := filepath.Join(base, "alice")
+	if err := os.Mkdir(homeDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", homeDir, err)
+	}
+	sshLink := filepath.Join(homeDir, ".ssh")
+	if err := os.Symlink(victimDir, sshLink); err != nil {
 		t.Fatalf("os.Symlink() = %v", err)
 	}
 
-	pw := &passwdEntry{Username: "alice", UID: -1, GID: -1, HomeDir: symlinkHome}
-	if _, err := writeAuthorizedKeysFile(pw, []string{"ssh-ed25519 AAAA key1"}, testGoogleComment); err == nil {
-		t.Fatalf("writeAuthorizedKeysFile() = nil, want error for symlinked HomeDir")
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
+	updated, err := writeAuthorizedKeysFileWithEnforce(pw, nil, testGoogleComment, true)
+	if err != nil {
+		t.Fatalf("writeAuthorizedKeysFileWithEnforce(keys=nil) = %v, want nil", err)
 	}
-	if _, err := os.Lstat(filepath.Join(realDir, ".ssh")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("os.Lstat(%q) err = %v, want os.ErrNotExist", filepath.Join(realDir, ".ssh"), err)
+	if updated {
+		t.Errorf("writeAuthorizedKeysFileWithEnforce(keys=nil) updated = true, want false")
+	}
+	if _, err := os.Lstat(sshLink); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Lstat(%q) = %v, want symlink removed", sshLink, err)
+	}
+	if _, err := os.Lstat(victimFile); err != nil {
+		t.Errorf("victim file %q was removed or inaccessible: %v", victimFile, err)
+	}
+}
+
+func TestWriteAuthorizedKeysFileDeprovisionUnlinksDanglingSymlinkSSHDir(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "alice")
+	if err := os.Mkdir(homeDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", homeDir, err)
+	}
+	sshLink := filepath.Join(homeDir, ".ssh")
+	if err := os.Symlink(filepath.Join(base, "does-not-exist"), sshLink); err != nil {
+		t.Fatalf("os.Symlink() = %v", err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
+	updated, err := writeAuthorizedKeysFileWithEnforce(pw, nil, testGoogleComment, true)
+	if err != nil {
+		t.Fatalf("writeAuthorizedKeysFileWithEnforce(keys=nil) = %v, want nil", err)
+	}
+	if updated {
+		t.Errorf("writeAuthorizedKeysFileWithEnforce(keys=nil) updated = true, want false")
+	}
+	if _, err := os.Lstat(sshLink); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Lstat(%q) = %v, want dangling symlink removed", sshLink, err)
+	}
+}
+
+func TestWriteAuthorizedKeysFileEmptyKeysUnlinksWritableFile(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
+	}
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.WriteFile(akPath, []byte("# Added by Google\nssh-ed25519 AAAA key1\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+	}
+	if err := os.Chmod(akPath, 0666); err != nil {
+		t.Fatalf("os.Chmod(%q, 0666) = %v", akPath, err)
+	}
+
+	pw := &passwdEntry{Username: "alice", UID: os.Getuid(), GID: os.Getgid(), HomeDir: homeDir}
+	updated, err := writeAuthorizedKeysFileWithEnforce(pw, nil, testGoogleComment, true)
+	if err != nil {
+		t.Fatalf("writeAuthorizedKeysFileWithEnforce(keys=nil) = %v, want nil", err)
+	}
+	if updated {
+		t.Errorf("writeAuthorizedKeysFileWithEnforce(keys=nil) updated = true, want false")
+	}
+	if _, err := os.Lstat(akPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Lstat(%q) = %v, want writable authorized_keys removed", akPath, err)
 	}
 }
 
@@ -634,98 +896,221 @@ func TestReadAuthorizedKeysAtRejectsOversizedFile(t *testing.T) {
 	}
 }
 
+func TestReadAuthorizedKeysAtRejectsNegativeUID(t *testing.T) {
+	sshDir := t.TempDir()
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.WriteFile(akPath, []byte("ssh-ed25519 AAAA key1\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+	}
+
+	sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+	}
+	defer unix.Close(sshFD)
+
+	if _, _, err := readAuthorizedKeysAt(sshFD, -1, true); err == nil {
+		t.Fatalf("readAuthorizedKeysAt(sshFD, -1, true) = nil, want error")
+	}
+}
+
+func TestReadAuthorizedKeysAtRejectsWritableMode(t *testing.T) {
+	tests := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{name: "group_writable_0660", mode: 0660},
+		{name: "world_writable_0666", mode: 0666},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sshDir := t.TempDir()
+			akPath := filepath.Join(sshDir, "authorized_keys")
+			if err := os.WriteFile(akPath, []byte("ssh-ed25519 AAAA key1\n"), 0600); err != nil {
+				t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+			}
+			if err := os.Chmod(akPath, tc.mode); err != nil {
+				t.Fatalf("os.Chmod(%q, %#o) = %v", akPath, tc.mode, err)
+			}
+
+			sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+			}
+			defer unix.Close(sshFD)
+
+			if _, _, err := readAuthorizedKeysAt(sshFD, os.Getuid(), true); err == nil {
+				t.Fatalf("readAuthorizedKeysAt(sshFD, %d, true) = nil, want error for mode %#o", os.Getuid(), tc.mode)
+			}
+		})
+	}
+}
+
 func TestCheckTrustedDirStat(t *testing.T) {
 	tests := []struct {
-		name        string
-		st          unix.Stat_t
-		wantUID     int
-		enforceRoot bool
-		wantErr     bool
+		name           string
+		st             unix.Stat_t
+		wantUID        int
+		enforceRoot    bool
+		allowRootOwner bool
+		wantErr        bool
 	}{
 		{
-			name:        "non_directory_rejected",
-			st:          unix.Stat_t{Mode: unix.S_IFREG | 0700, Uid: 1001},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     true,
+			name:           "user_owned_0750_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0750, Uid: 1001, Gid: 1001},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        false,
 		},
 		{
-			name:        "user_owned_0750_allowed",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0750, Uid: 1001, Gid: 1001},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     false,
+			name:           "user_owned_group_writable_upg_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 1001, Gid: 1001},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        false,
 		},
 		{
-			name:        "user_owned_group_writable_upg_allowed",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 1001, Gid: 1001},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     false,
+			name:           "world_writable_rejected_even_with_sticky",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | unix.S_ISVTX | 0777, Uid: 1001},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
 		},
 		{
-			name:        "world_writable_rejected_even_with_sticky",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | unix.S_ISVTX | 0777, Uid: 1001},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     true,
+			name:           "root_owned_0755_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0755, Uid: 0, Gid: 0},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        false,
 		},
 		{
-			name:        "root_owned_0755_allowed",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0755, Uid: 0, Gid: 0},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     false,
+			name:           "root_owned_root_group_writable_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 0},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        false,
 		},
 		{
-			name:        "root_owned_root_group_writable_allowed",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 0},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     false,
+			name:           "root_user_root_owned_non_root_group_writable_rejected",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 100},
+			wantUID:        0,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
 		},
 		{
-			name:        "root_user_root_owned_group_writable_allowed",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 100},
-			wantUID:     0,
-			enforceRoot: true,
-			wantErr:     false,
+			name:           "root_owned_non_root_group_writable_rejected",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 100},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
 		},
 		{
-			name:        "root_owned_non_root_group_writable_rejected",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 100},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     true,
+			name:           "foreign_uid_rejected",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 1002, Gid: 1002},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
 		},
 		{
-			name:        "foreign_uid_rejected",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 1002, Gid: 1002},
-			wantUID:     1001,
-			enforceRoot: true,
-			wantErr:     true,
+			name:           "negative_uid_non_root_dir_rejected",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 1002, Gid: 1002},
+			wantUID:        -1,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
 		},
 		{
-			name:        "negative_uid_skips_owner_check",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 1002, Gid: 1002},
-			wantUID:     -1,
-			enforceRoot: true,
-			wantErr:     false,
+			name:           "negative_uid_root_dir_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0755, Uid: 0, Gid: 0},
+			wantUID:        -1,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        false,
 		},
 		{
-			name:        "not_enforced_foreign_uid_allowed",
-			st:          unix.Stat_t{Mode: unix.S_IFDIR | 0777, Uid: 1002, Gid: 1002},
-			wantUID:     1001,
-			enforceRoot: false,
-			wantErr:     false,
+			name:           "negative_uid_root_group_writable_rejected",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0775, Uid: 0, Gid: 100},
+			wantUID:        -1,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
+		},
+		{
+			name:           "uid_uint32_truncation_rejected",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 1, Gid: 1},
+			wantUID:        (1 << 32) + 1,
+			enforceRoot:    true,
+			allowRootOwner: true,
+			wantErr:        true,
+		},
+		{
+			name:           "symlink_root_owned_rejected_for_non_root_user",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0755, Uid: 0, Gid: 0},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: false,
+			wantErr:        true,
+		},
+		{
+			name:           "symlink_root_owned_allowed_for_root_user",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 0, Gid: 0},
+			wantUID:        0,
+			enforceRoot:    true,
+			allowRootOwner: false,
+			wantErr:        false,
+		},
+		{
+			name:           "symlink_user_owned_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0700, Uid: 1001, Gid: 1001},
+			wantUID:        1001,
+			enforceRoot:    true,
+			allowRootOwner: false,
+			wantErr:        false,
+		},
+		{
+			name:           "not_enforced_foreign_uid_allowed",
+			st:             unix.Stat_t{Mode: unix.S_IFDIR | 0777, Uid: 1002, Gid: 1002},
+			wantUID:        1001,
+			enforceRoot:    false,
+			allowRootOwner: true,
+			wantErr:        false,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkTrustedDirStat(&tc.st, tc.wantUID, tc.enforceRoot)
+			err := checkTrustedDirStat(&tc.st, tc.wantUID, tc.enforceRoot, tc.allowRootOwner)
 			if (err != nil) != tc.wantErr {
-				t.Errorf("checkTrustedDirStat(%+v, %d, %t) err = %v, wantErr %t", tc.st, tc.wantUID, tc.enforceRoot, err, tc.wantErr)
+				t.Errorf("checkTrustedDirStat(%+v, %d, %t, %t) err = %v, wantErr %t", tc.st, tc.wantUID, tc.enforceRoot, tc.allowRootOwner, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestOpenHomeDirRejectsInvalidPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		homeDir string
+	}{
+		{name: "relative_path", homeDir: "relative/home"},
+		{name: "root_dir", homeDir: "/"},
+		{name: "dotdot_to_root", homeDir: "/home/.."},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fd, err := openHomeDir(tc.homeDir, os.Getuid(), true)
+			if err == nil {
+				_ = unix.Close(fd)
+				t.Fatalf("openHomeDir(%q) = nil, want error", tc.homeDir)
 			}
 		})
 	}
@@ -743,11 +1128,210 @@ func TestOpenHomeDirAllowsAncestorSymlink(t *testing.T) {
 		t.Fatalf("os.Symlink(%q, %q) = %v", realHomeRoot, homeLink, err)
 	}
 
-	fd, err := openHomeDir(filepath.Join(homeLink, "alice"), -1, false)
+	fd, err := openHomeDir(filepath.Join(homeLink, "alice"), os.Getuid(), true)
 	if err != nil {
 		t.Fatalf("openHomeDir() = %v, want nil", err)
 	}
-	_ = unix.Close(fd)
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("unix.Close(%d) = %v", fd, err)
+	}
+}
+
+func TestOpenHomeDirEnforcesOwnerAndPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "alice")
+	if err := os.Mkdir(dir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", dir, err)
+	}
+
+	fd, err := openHomeDir(dir, os.Getuid(), true)
+	if err != nil {
+		t.Fatalf("openHomeDir(%q, selfUID, true) = %v, want nil", dir, err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("unix.Close(%d) = %v", fd, err)
+	}
+
+	if fd, err := openHomeDir(dir, os.Getuid()+1, true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openHomeDir(%q, otherUID, true) = nil, want owner error", dir)
+	}
+
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q, 0777) = %v", dir, err)
+	}
+	if fd, err := openHomeDir(dir, os.Getuid(), true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openHomeDir(%q, 0777) = nil, want world-writable error", dir)
+	}
+}
+
+func TestOpenHomeDirSymlink(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", realDir, err)
+	}
+	symlinkHome := filepath.Join(base, "alice_link")
+	if err := os.Symlink(realDir, symlinkHome); err != nil {
+		t.Fatalf("os.Symlink() = %v", err)
+	}
+
+	fd, err := openHomeDir(symlinkHome, os.Getuid(), true)
+	if err != nil {
+		t.Fatalf("openHomeDir(%q, selfUID, true) = %v, want nil", symlinkHome, err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("unix.Close(%d) = %v", fd, err)
+	}
+
+	if fd, err := openHomeDir(symlinkHome, os.Getuid()+1, true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openHomeDir(%q, otherUID, true) = nil, want owner error", symlinkHome)
+	}
+
+	if err := os.Chmod(realDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q, 0777) = %v", realDir, err)
+	}
+	if fd, err := openHomeDir(symlinkHome, os.Getuid(), true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openHomeDir(%q, 0777 target) = nil, want world-writable error", symlinkHome)
+	}
+}
+
+func TestOpenOrCreateSSHDirEnforcesOwnerAndPermissions(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
+	}
+
+	homeFD, err := openHomeDir(homeDir, os.Getuid(), true)
+	if err != nil {
+		t.Fatalf("openHomeDir(%q) = %v", homeDir, err)
+	}
+	defer func() {
+		if err := unix.Close(homeFD); err != nil {
+			t.Errorf("unix.Close(homeFD) = %v", err)
+		}
+	}()
+
+	fd, err := openOrCreateSSHDir(homeFD, os.Getuid(), os.Getgid(), false, true)
+	if err != nil {
+		t.Fatalf("openOrCreateSSHDir(selfUID, true) = %v, want nil", err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("unix.Close(%d) = %v", fd, err)
+	}
+
+	if fd, err := openOrCreateSSHDir(homeFD, os.Getuid()+1, os.Getgid(), false, true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openOrCreateSSHDir(otherUID, true) = nil, want owner error")
+	}
+
+	if err := os.Chmod(sshDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q, 0777) = %v", sshDir, err)
+	}
+	if fd, err := openOrCreateSSHDir(homeFD, os.Getuid(), os.Getgid(), false, true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openOrCreateSSHDir(0777) = nil, want world-writable error")
+	}
+}
+
+func TestOpenOrCreateSSHDirSymlinkOwnerEnforcement(t *testing.T) {
+	base := t.TempDir()
+	targetDir := filepath.Join(base, "target_ssh")
+	if err := os.Mkdir(targetDir, 0700); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", targetDir, err)
+	}
+	homeDir := filepath.Join(base, "alice")
+	if err := os.Mkdir(homeDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", homeDir, err)
+	}
+	if err := os.Symlink(targetDir, filepath.Join(homeDir, ".ssh")); err != nil {
+		t.Fatalf("os.Symlink() = %v", err)
+	}
+
+	homeFD, err := openHomeDir(homeDir, os.Getuid(), true)
+	if err != nil {
+		t.Fatalf("openHomeDir(%q) = %v", homeDir, err)
+	}
+	defer func() {
+		if err := unix.Close(homeFD); err != nil {
+			t.Errorf("unix.Close(homeFD) = %v", err)
+		}
+	}()
+
+	fd, err := openOrCreateSSHDir(homeFD, os.Getuid(), os.Getgid(), false, true)
+	if err != nil {
+		t.Fatalf("openOrCreateSSHDir(symlink selfUID) = %v, want nil", err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("unix.Close(%d) = %v", fd, err)
+	}
+
+	if fd, err := openOrCreateSSHDir(homeFD, os.Getuid()+1, os.Getgid(), true, true); err == nil {
+		_ = unix.Close(fd)
+		t.Errorf("openOrCreateSSHDir(symlink otherUID) = nil, want owner error")
+	}
+}
+
+func TestOpenOrCreateSSHDirRemovesDirOnChownFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping non-root chown failure test when running as root")
+	}
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	if err := os.Mkdir(homeDir, 0750); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", homeDir, err)
+	}
+	homeFD, err := openHomeDir(homeDir, os.Getuid(), false)
+	if err != nil {
+		t.Fatalf("openHomeDir(%q) = %v", homeDir, err)
+	}
+	defer func() {
+		if err := unix.Close(homeFD); err != nil {
+			t.Errorf("unix.Close(homeFD) = %v", err)
+		}
+	}()
+
+	if fd, err := openOrCreateSSHDir(homeFD, 0, 0, true, false); err == nil {
+		_ = unix.Close(fd)
+		t.Fatalf("openOrCreateSSHDir(uid=0, gid=0) = nil, want chown error")
+	}
+	if _, err := os.Lstat(filepath.Join(homeDir, ".ssh")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Lstat(.ssh) = %v, want os.ErrNotExist after chown rollback", err)
+	}
+}
+
+func TestIsEmptyDirFD(t *testing.T) {
+	dir := t.TempDir()
+	fd, err := openAtNoFollow(unix.AT_FDCWD, dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatalf("openAtNoFollow(%q) = %v", dir, err)
+	}
+	defer func() {
+		if err := unix.Close(fd); err != nil {
+			t.Errorf("unix.Close(%d) = %v", fd, err)
+		}
+	}()
+
+	empty, err := isEmptyDirFD(fd)
+	if err != nil {
+		t.Fatalf("isEmptyDirFD(empty) = %v, want nil", err)
+	}
+	if !empty {
+		t.Errorf("isEmptyDirFD(empty) = false, want true")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "existing"), []byte("x"), 0600); err != nil {
+		t.Fatalf("os.WriteFile() = %v", err)
+	}
+	empty, err = isEmptyDirFD(fd)
+	if err != nil {
+		t.Fatalf("isEmptyDirFD(non-empty) = %v, want nil", err)
+	}
+	if empty {
+		t.Errorf("isEmptyDirFD(non-empty) = true, want false")
+	}
 }
 
 func TestRemoveGoogleUserRevokesSudoOnKeyError(t *testing.T) {

@@ -522,11 +522,15 @@ func updateAuthorizedKeysFile(ctx context.Context, user string, keys []string) e
 	}
 
 	if _, err := exec.LookPath("restorecon"); err == nil {
-		sshpath := path.Join(passwd.HomeDir, ".ssh")
+		// restorecon requires path strings to consult SELinux file_contexts. It
+		// canonicalizes parent directories via realpath before matching policy and
+		// does not dereference the final symlink component, so avoid -R on the
+		// user-owned .ssh directory.
+		sshpath := filepath.Join(passwd.HomeDir, ".ssh")
 		if err := run.Quiet(ctx, "restorecon", sshpath); err != nil {
 			return fmt.Errorf("error setting selinux context: %+v", err)
 		}
-		akpath := path.Join(sshpath, "authorized_keys")
+		akpath := filepath.Join(sshpath, "authorized_keys")
 		if err := run.Quiet(ctx, "restorecon", akpath); err != nil {
 			return fmt.Errorf("error setting selinux context: %+v", err)
 		}
