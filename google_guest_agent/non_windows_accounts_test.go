@@ -1142,24 +1142,31 @@ func TestOpenHomeDirEnforcesOwnerAndPermissions(t *testing.T) {
 	if err := os.Mkdir(dir, 0750); err != nil {
 		t.Fatalf("os.Mkdir(%q) = %v", dir, err)
 	}
+	ownerUID := os.Geteuid()
+	if ownerUID == 0 {
+		ownerUID = 1001
+		if err := os.Chown(dir, ownerUID, ownerUID); err != nil {
+			t.Fatalf("os.Chown(%q, %d, %d) = %v", dir, ownerUID, ownerUID, err)
+		}
+	}
 
-	fd, err := openHomeDir(dir, os.Getuid(), true)
+	fd, err := openHomeDir(dir, ownerUID, true)
 	if err != nil {
-		t.Fatalf("openHomeDir(%q, selfUID, true) = %v, want nil", dir, err)
+		t.Fatalf("openHomeDir(%q, %d, true) = %v, want nil", dir, ownerUID, err)
 	}
 	if err := unix.Close(fd); err != nil {
 		t.Errorf("unix.Close(%d) = %v", fd, err)
 	}
 
-	if fd, err := openHomeDir(dir, os.Getuid()+1, true); err == nil {
+	if fd, err := openHomeDir(dir, ownerUID+1, true); err == nil {
 		_ = unix.Close(fd)
-		t.Errorf("openHomeDir(%q, otherUID, true) = nil, want owner error", dir)
+		t.Errorf("openHomeDir(%q, %d, true) = nil, want owner error", dir, ownerUID+1)
 	}
 
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatalf("os.Chmod(%q, 0777) = %v", dir, err)
 	}
-	if fd, err := openHomeDir(dir, os.Getuid(), true); err == nil {
+	if fd, err := openHomeDir(dir, ownerUID, true); err == nil {
 		_ = unix.Close(fd)
 		t.Errorf("openHomeDir(%q, 0777) = nil, want world-writable error", dir)
 	}
@@ -1204,8 +1211,20 @@ func TestOpenOrCreateSSHDirEnforcesOwnerAndPermissions(t *testing.T) {
 	if err := os.MkdirAll(sshDir, 0700); err != nil {
 		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
 	}
+	ownerUID := os.Geteuid()
+	ownerGID := os.Getegid()
+	if ownerUID == 0 {
+		ownerUID = 1001
+		ownerGID = 1001
+		if err := os.Chown(homeDir, ownerUID, ownerGID); err != nil {
+			t.Fatalf("os.Chown(%q, %d, %d) = %v", homeDir, ownerUID, ownerGID, err)
+		}
+		if err := os.Chown(sshDir, ownerUID, ownerGID); err != nil {
+			t.Fatalf("os.Chown(%q, %d, %d) = %v", sshDir, ownerUID, ownerGID, err)
+		}
+	}
 
-	homeFD, err := openHomeDir(homeDir, os.Getuid(), true)
+	homeFD, err := openHomeDir(homeDir, ownerUID, true)
 	if err != nil {
 		t.Fatalf("openHomeDir(%q) = %v", homeDir, err)
 	}
@@ -1215,23 +1234,23 @@ func TestOpenOrCreateSSHDirEnforcesOwnerAndPermissions(t *testing.T) {
 		}
 	}()
 
-	fd, err := openOrCreateSSHDir(homeFD, os.Getuid(), os.Getgid(), false, true)
+	fd, err := openOrCreateSSHDir(homeFD, ownerUID, ownerGID, false, true)
 	if err != nil {
-		t.Fatalf("openOrCreateSSHDir(selfUID, true) = %v, want nil", err)
+		t.Fatalf("openOrCreateSSHDir(%d, true) = %v, want nil", ownerUID, err)
 	}
 	if err := unix.Close(fd); err != nil {
 		t.Errorf("unix.Close(%d) = %v", fd, err)
 	}
 
-	if fd, err := openOrCreateSSHDir(homeFD, os.Getuid()+1, os.Getgid(), false, true); err == nil {
+	if fd, err := openOrCreateSSHDir(homeFD, ownerUID+1, ownerGID, false, true); err == nil {
 		_ = unix.Close(fd)
-		t.Errorf("openOrCreateSSHDir(otherUID, true) = nil, want owner error")
+		t.Errorf("openOrCreateSSHDir(%d, true) = nil, want owner error", ownerUID+1)
 	}
 
 	if err := os.Chmod(sshDir, 0777); err != nil {
 		t.Fatalf("os.Chmod(%q, 0777) = %v", sshDir, err)
 	}
-	if fd, err := openOrCreateSSHDir(homeFD, os.Getuid(), os.Getgid(), false, true); err == nil {
+	if fd, err := openOrCreateSSHDir(homeFD, ownerUID, ownerGID, false, true); err == nil {
 		_ = unix.Close(fd)
 		t.Errorf("openOrCreateSSHDir(0777) = nil, want world-writable error")
 	}
