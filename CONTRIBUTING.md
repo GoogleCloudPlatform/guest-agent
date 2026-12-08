@@ -36,6 +36,10 @@ This project follows
 1. Ensure that your code has an appropriate set of unit tests which all pass.
 1. Submit a pull request.
 
+After a maintainer approves your pull request on GitHub, Copybara imports it
+into Google's internal source repository for review and then exports the change
+back to this repository.
+
 ## Contributing a new sample App
 
 1. Submit an issue to the `GoogleCloudPlatform/Template` repo describing your
