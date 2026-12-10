@@ -69,7 +69,8 @@ pushd %{name}-extra-%{version}/
   VERSION=%{version} make cmd/gce_metadata_script_runner/gce_metadata_script_runner
   VERSION=%{version} make cmd/metadata_script_runner_compat/gce_compat_metadata_script_runner
   make cmd/mwlid_extension/mwlid_extension
-  make cmd/guest_telemetry_extension/guest_telemetry;\
+  make cmd/guest_telemetry_extension/guest_telemetry
+  make cmd/guest_net_telemetry/guest_net_telemetry
 popd
 %endif
 
@@ -101,6 +102,9 @@ install -p -m 0755 %{name}-extra-%{version}/cmd/mwlid_extension/mwlid_extension 
 install -d %{buildroot}%{_exec_prefix}/lib/google/guest_agent/GuestTelemetryExtension
 install -p -m 0644 %{name}-extra-%{version}/build/configs/usr/lib/google/guest_agent/GuestTelemetryExtension/manifest.binpb %{buildroot}%{_exec_prefix}/lib/google/guest_agent/GuestTelemetryExtension/manifest.binpb
 install -p -m 0755 %{name}-extra-%{version}/cmd/guest_telemetry_extension/guest_telemetry %{buildroot}%{_exec_prefix}/lib/google/guest_agent/GuestTelemetryExtension/guest_telemetry
+install -d %{buildroot}%{_exec_prefix}/lib/google/guest_agent/GuestNetTelemetry
+install -p -m 0644 %{name}-extra-%{version}/build/configs/usr/lib/google/guest_agent/GuestNetTelemetry/manifest.binpb %{buildroot}%{_exec_prefix}/lib/google/guest_agent/GuestNetTelemetry/manifest.binpb
+install -p -m 0755 %{name}-extra-%{version}/cmd/guest_net_telemetry/guest_net_telemetry %{buildroot}%{_exec_prefix}/lib/google/guest_agent/GuestNetTelemetry/guest_net_telemetry
 %endif
 
 %if 0%{?el6}
@@ -143,6 +147,8 @@ install -p -m 0644 90-%{name}.preset %{buildroot}%{_presetdir}/90-%{name}.preset
 %{_exec_prefix}/lib/google/guest_agent/ManagedWorkloadIdentityExtension/manifest.binpb
 %{_exec_prefix}/lib/google/guest_agent/GuestTelemetryExtension/guest_telemetry
 %{_exec_prefix}/lib/google/guest_agent/GuestTelemetryExtension/manifest.binpb
+%{_exec_prefix}/lib/google/guest_agent/GuestNetTelemetry/guest_net_telemetry
+%{_exec_prefix}/lib/google/guest_agent/GuestNetTelemetry/manifest.binpb
 %endif
 
 %{_bindir}/google_metadata_script_runner
