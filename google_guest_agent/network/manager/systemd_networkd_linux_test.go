@@ -137,7 +137,7 @@ func (s systemdMockRunner) WithOutput(ctx context.Context, name string, args ...
 		}
 		return &run.Result{}
 	}
-	if name == "/bin/sh" && slices.Contains(args, "networkctl status iface --json=short") {
+	if name == "networkctl" && slices.Equal(args, []string{"status", "iface", "--json=short"}) {
 		statusOpts := s.statusOpts
 
 		if statusOpts.returnErr {
