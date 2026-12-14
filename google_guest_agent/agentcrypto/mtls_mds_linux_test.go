@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/cfg"
@@ -80,6 +81,71 @@ func TestReadAndWriteRootCACertError(t *testing.T) {
 
 	if _, err := j.readRootCACert(v); err == nil {
 		t.Errorf("readRootCACert(%+v) succeeded unexpectedly for invalid PEM certificate, want error", v)
+	}
+}
+
+// setUmask sets the process umask for the duration of the test, so that the
+// directory modes created by the code under test are deterministic.
+func setUmask(t *testing.T, mask int) {
+	t.Helper()
+	old := syscall.Umask(mask)
+	t.Cleanup(func() { syscall.Umask(old) })
+}
+
+func TestWriteRootCACertCreatesDir(t *testing.T) {
+	setUmask(t, 0022)
+	credsDir := filepath.Join(t.TempDir(), "google-mds-mtls")
+	crt := filepath.Join(credsDir, rootCACertFileName)
+	j := &CredsJob{}
+
+	if err := j.writeRootCACert(t.Context(), []byte(validCertPEM), crt); err != nil {
+		t.Fatalf("writeRootCACert(ctx, validCertPEM, %q) failed unexpectedly: %v", crt, err)
+	}
+
+	dirInfo, err := os.Stat(credsDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed unexpectedly: %v", credsDir, err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0755 {
+		t.Errorf("writeRootCACert(ctx, _, %q) created directory with mode %#o, want %#o", crt, got, 0755)
+	}
+}
+
+func TestWriteClientCredentials(t *testing.T) {
+	setUmask(t, 0022)
+	credsDir := filepath.Join(t.TempDir(), "google-mds-mtls")
+	clientKey := filepath.Join(credsDir, clientCredsFileName)
+	j := &CredsJob{}
+	want := "test-client-credentials"
+
+	if err := j.writeClientCredentials([]byte(want), clientKey); err != nil {
+		t.Fatalf("writeClientCredentials(%q, %q) failed unexpectedly: %v", want, clientKey, err)
+	}
+
+	dirInfo, err := os.Stat(credsDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed unexpectedly: %v", credsDir, err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0755 {
+		t.Errorf("writeClientCredentials(_, %q) created directory with mode %#o, want %#o", clientKey, got, 0755)
+	}
+
+	got, err := os.ReadFile(clientKey)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed unexpectedly: %v", clientKey, err)
+	}
+	if string(got) != want {
+		t.Errorf("writeClientCredentials(%q, %q) wrote %q, want %q", want, clientKey, got, want)
+	}
+
+	// The client credentials are meant to be readable by all processes on the
+	// VM, like the plain HTTP metadata server endpoint.
+	fileInfo, err := os.Stat(clientKey)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed unexpectedly: %v", clientKey, err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0644 {
+		t.Errorf("writeClientCredentials(_, %q) wrote file with mode %#o, want %#o", clientKey, got, 0644)
 	}
 }
 

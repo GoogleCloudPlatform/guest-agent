@@ -39,8 +39,8 @@ const (
 // writeRootCACert writes Root CA cert from UEFI variable to output file.
 func (j *CredsJob) writeRootCACert(ctx context.Context, content []byte, outputFile string) error {
 	// The directory should be executable, but the file does not need to be.
-	if err := os.MkdirAll(filepath.Dir(outputFile), 0655); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(outputFile), 0755); err != nil {
+		return fmt.Errorf("failed to create directory for %q: %w", outputFile, err)
 	}
 	if err := utils.SaferWriteFile(content, outputFile, 0644); err != nil {
 		return err
@@ -62,8 +62,8 @@ func (j *CredsJob) writeRootCACert(ctx context.Context, content []byte, outputFi
 // writeClientCredentials stores client credentials (certificate and private key).
 func (j *CredsJob) writeClientCredentials(plaintext []byte, outputFile string) error {
 	// The directory should be executable, but the file does not need to be.
-	if err := os.MkdirAll(filepath.Dir(outputFile), 0655); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(outputFile), 0755); err != nil {
+		return fmt.Errorf("failed to create directory for %q: %w", outputFile, err)
 	}
 	return utils.SaferWriteFile(plaintext, outputFile, 0644)
 }
