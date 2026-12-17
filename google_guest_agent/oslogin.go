@@ -27,6 +27,7 @@ import (
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/cfg"
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/events"
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/events/sshtrustedca"
+	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/osinfo"
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/run"
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/sshca"
 	"github.com/GoogleCloudPlatform/guest-agent/metadata"
@@ -39,6 +40,52 @@ const (
 	defaultNSSwitchConfigPath = "/etc/nsswitch.conf"
 	defaultPAMConfigPath      = "/etc/pam.d/sshd"
 	defaultGroupConfigPath    = "/etc/security/group.conf"
+
+	// defaultGoogleSudoersDir stores per-user OS Login sudoers configs.
+	defaultGoogleSudoersDir = "/var/google-sudoers.d"
+
+	// defaultGoogleUsersDir stores per-user OS Login SSH configs.
+	defaultGoogleUsersDir = "/var/google-users.d"
+
+	// sourcePerUserConfigs is the sshd_config directive including user configs.
+	sourcePerUserConfigs = "Include " + defaultGoogleUsersDir + "/*"
+
+	// OS IDs from /etc/os-release (or /etc/system-release) for distributions
+	// whose older releases ship OpenSSH without sshd_config Include support.
+	debianOSID       = "debian"
+	ubuntuOSID       = "ubuntu"
+	rhelOSID         = "rhel"
+	centosOSID       = "centos"
+	olOSID           = "ol"
+	scientificOSID   = "scientific"
+	rockyOSID        = "rocky"
+	almalinuxOSID    = "almalinux"
+	slesOSID         = "sles"
+	slesSAPOSID      = "sles_sap"
+	openSUSEOSID     = "opensuse"
+	openSUSELeapOSID = "opensuse-leap"
+
+	// centosLinuxPrettyNamePrefix matches /etc/os-release PRETTY_NAME for
+	// CentOS Linux (e.g. "CentOS Linux 8 (Core)" on 8.0-8.2 and
+	// "CentOS Linux 8" on 8.3-8.5), distinct from "CentOS Stream 8".
+	centosLinuxPrettyNamePrefix = "CentOS Linux"
+
+	// Version thresholds for sshd_config Include support:
+	//   - Debian: 11 (Bullseye) ships OpenSSH 8.4p1 (Debian 10 ships 7.9p1).
+	//   - Ubuntu: 20.04 (Focal) ships OpenSSH 8.2p1 (18.04 ships 7.6p1).
+	//   - Enterprise Linux: EL 8.6 and CentOS Stream 8 backport Include to
+	//     OpenSSH 8.0p1-12+ (RHBZ#1926103, RHSA-2022:2013; EL 8.0 ships 7.8p1,
+	//     EL 8.1-8.5 and CentOS Linux 8 (EOL at 8.5) ship <= 8.0p1-10 without
+	//     Include, EL7 ships 7.4p1).
+	//   - SLES / openSUSE Leap: 15 SP3 / 15.3 ships OpenSSH 8.4p1 (15 GA-SP2 and
+	//     15.0-15.2 ship 7.6p1-8.1p1; SLES 12 and Leap 42.x ship <= 7.2p2).
+	debianMinSSHDIncludeMajor = 11
+	ubuntuMinSSHDIncludeMajor = 20
+	elMinSSHDIncludeMajor     = 8
+	el8MinSSHDIncludeMinor    = 6
+	slesMinSSHDIncludeMajor   = 15
+	sles15MinSSHDIncludeMinor = 3
+	openSUSELeapLegacyMajor   = 42
 )
 
 var (
@@ -184,7 +231,7 @@ func (o *osloginMgr) Set(ctx context.Context) error {
 	}
 
 	logger.Debugf("Updating SSH config...")
-	if err := writeSSHConfig(enable, twofactor, skey, reqCerts); err != nil {
+	if err := writeSSHConfig(defaultSSHDConfigPath, enable, twofactor, skey, reqCerts, osInfo); err != nil {
 		logger.Errorf("Error updating SSH config: %v.", err)
 	}
 
@@ -224,7 +271,7 @@ func (o *osloginMgr) Set(ctx context.Context) error {
 
 	if enable {
 		logger.Debugf("Creating OS Login dirs, if needed...")
-		if err := createOSLoginDirs(ctx); err != nil {
+		if err := createOSLoginDirs(ctx, []string{defaultGoogleSudoersDir, defaultGoogleUsersDir}); err != nil {
 			logger.Errorf("Error creating OS Login directory: %v.", err)
 		}
 
@@ -334,7 +381,90 @@ func writeConfigFile(path, contents string) error {
 	return nil
 }
 
-func updateSSHConfig(sshConfig string, enable, twofactor, skey, reqCerts bool) string {
+// supportsSSHDInclude reports whether the OS ships an OpenSSH daemon that
+// supports the sshd_config Include directive. Older distributions predate
+// sshd_config Include support (added in OpenSSH 8.2, with a backport in
+// EL 8.6's OpenSSH 8.0p1-13.el8 via RHBZ#1926103) and fail to start sshd if
+// Include is present:
+//   - Debian < 11 (e.g. Debian 9 with OpenSSH 7.4p1, Debian 10 with OpenSSH
+//     7.9p1)
+//   - Ubuntu < 20.04 (e.g. 16.04 Xenial with OpenSSH 7.2p2, 18.04 Bionic with
+//     OpenSSH 7.6p1)
+//   - Enterprise Linux < 8.6 and CentOS Linux 8 (rhel, centos, ol, scientific,
+//     rocky, almalinux; e.g. EL7 with OpenSSH 7.4p1, EL 8.0 with 7.8p1,
+//     EL 8.1-8.5 and CentOS Linux 8 (EOL at 8.5, whereas CentOS Stream 8
+//     received the backport) with OpenSSH 8.0p1 prior to 8.0p1-12 / RHBZ#1926103)
+//   - SLES < 15.3 and openSUSE Leap < 15.3 (sles, sles_sap, opensuse,
+//     opensuse-leap; e.g. SLES 12 SP5 and Leap 42.3 with OpenSSH 7.2p2,
+//     SLES 15 GA-SP2 and Leap 15.0-15.2 with OpenSSH 7.6p1-8.1p1)
+//
+// Security trade-off: omitting `Include /var/google-users.d/*` on these older
+// OS releases is intentional for compatibility. Without Include, sshd does not
+// load per-user `/var/google-users.d/$USER` configs (`AuthorizedKeysFile
+// /dev/null`), leaving `~/.ssh/authorized_keys` active for OS Login users on
+// those EOL hosts. Setting `AuthorizedKeysFile /dev/null` globally in
+// headerBlock is not possible because `~/.ssh/authorized_keys` must remain
+// functional for local (non-OS Login) accounts.
+//
+// Note: `/var/google-users.d/$USER` files continue to be written so an in-place
+// upgrade to a newer OS enforces them once Include is added.
+func supportsSSHDInclude(info osinfo.OSInfo) bool {
+	// osinfo.Get() leaves Major == 0 when VERSION_ID is missing or fails to
+	// parse; keep Include enabled in that case to fail closed and preserve
+	// per-user AuthorizedKeysFile /dev/null enforcement.
+	if info.Version.Major == 0 {
+		return true
+	}
+	switch info.OS {
+	case debianOSID:
+		return info.Version.Major >= debianMinSSHDIncludeMajor
+	case ubuntuOSID:
+		return info.Version.Major >= ubuntuMinSSHDIncludeMajor
+	case rhelOSID, centosOSID, olOSID, scientificOSID, rockyOSID, almalinuxOSID:
+		if info.Version.Major == elMinSSHDIncludeMajor {
+			// CentOS Linux 8 reached EOL at 8.5 before the Include backport, but
+			// /etc/os-release reports ID="centos" and VERSION_ID="8" (Length == 1).
+			// Match by prefix to cover both "CentOS Linux 8 (Core)" (8.0-8.2) and
+			// "CentOS Linux 8" (8.3-8.5); CentOS Stream 8 reports
+			// PRETTY_NAME="CentOS Stream 8" and received the backport.
+			if info.OS == centosOSID && strings.HasPrefix(info.PrettyName, centosLinuxPrettyNamePrefix) {
+				return false
+			}
+			// Other minorless EL 8 inputs (including CentOS Stream 8, which
+			// reports VERSION_ID="8" with Length == 1) fail closed when the
+			// minor version is absent.
+			if info.Version.Length > 1 {
+				return info.Version.Minor >= el8MinSSHDIncludeMinor
+			}
+			return true
+		}
+		return info.Version.Major > elMinSSHDIncludeMajor
+	case slesOSID, slesSAPOSID, openSUSEOSID, openSUSELeapOSID:
+		// openSUSE Leap 42.x preceded 15.0 (based on SLES 12, OpenSSH <= 7.2p2)
+		// and reported ID=opensuse before Leap 15.0 switched to ID=opensuse-leap.
+		if info.OS == openSUSEOSID && info.Version.Major == openSUSELeapLegacyMajor {
+			return false
+		}
+		if info.Version.Major == slesMinSSHDIncludeMajor {
+			return info.Version.Minor >= sles15MinSSHDIncludeMinor
+		}
+		return info.Version.Major > slesMinSSHDIncludeMajor
+	default:
+		return true
+	}
+}
+
+// osVersionString returns info.VersionID when populated (preserving
+// zero-padded values such as Ubuntu's "18.04"), falling back to
+// info.Version.String().
+func osVersionString(info osinfo.OSInfo) string {
+	if info.VersionID != "" {
+		return info.VersionID
+	}
+	return info.Version.String()
+}
+
+func updateSSHConfig(sshConfig string, enable, twofactor, skey, reqCerts bool, info osinfo.OSInfo) string {
 	// TODO: this feels like a case for a text/template
 	challengeResponseEnable := "ChallengeResponseAuthentication yes"
 	authorizedKeysCommand := "AuthorizedKeysCommand /usr/bin/google_authorized_keys"
@@ -348,7 +478,6 @@ func updateSSHConfig(sshConfig string, enable, twofactor, skey, reqCerts bool) s
 		}
 	}
 	authorizedKeysUser := "AuthorizedKeysCommandUser root"
-	sourcePerUserConfigs := "Include /var/google-users.d/*"
 
 	// Certificate based authentication.
 	authorizedPrincipalsCommand := "AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k"
@@ -356,7 +485,7 @@ func updateSSHConfig(sshConfig string, enable, twofactor, skey, reqCerts bool) s
 	trustedUserCAKeys := "TrustedUserCAKeys " + sshtrustedca.DefaultPipePath
 
 	twoFactorAuthMethods := "AuthenticationMethods publickey,keyboard-interactive"
-	if (osInfo.OS == "rhel" || osInfo.OS == "centos") && osInfo.Version.Major == 6 {
+	if (info.OS == rhelOSID || info.OS == centosOSID) && info.Version.Major == 6 {
 		authorizedKeysUser = "AuthorizedKeysCommandRunAs root"
 		twoFactorAuthMethods = "RequiredAuthentications2 publickey,keyboard-interactive"
 	}
@@ -386,27 +515,40 @@ func updateSSHConfig(sshConfig string, enable, twofactor, skey, reqCerts bool) s
 
 		// Start a footer block for Match blocks, including per-user configs from
 		// /var/google-users.d and the exception for service accounts when 2FA is enabled.
-		filtered = append(filtered, googleBlockStart, sourcePerUserConfigs)
-		if twofactor {
-			filtered = append(filtered, matchblock1, matchblock2)
+		var footerBlock []string
+		if supportsSSHDInclude(info) {
+			footerBlock = append(footerBlock, sourcePerUserConfigs)
+		} else {
+			// Intentionally omit Include on older OSes (Debian < 11, Ubuntu < 20.04,
+			// EL < 8.6 / CentOS Linux 8, SLES/openSUSE Leap < 15.3) whose OpenSSH
+			// lacks Include support. We cannot emit AuthorizedKeysFile /dev/null
+			// globally in headerBlock because ~/.ssh/authorized_keys must still work
+			// for local non-OS Login accounts.
+			logger.Warningf("Skipping sshd_config %q on %s %s because this OS release ships an OpenSSH daemon without Include support; per-user AuthorizedKeysFile restrictions are not enforced on this OS.", sourcePerUserConfigs, info.OS, osVersionString(info))
 		}
-		// End the footer, marking the end of the sshd_config file.
-		filtered = append(filtered, googleBlockEnd)
+		if twofactor {
+			footerBlock = append(footerBlock, matchblock1, matchblock2)
+		}
+		if len(footerBlock) > 0 {
+			filtered = append(filtered, googleBlockStart)
+			filtered = append(filtered, footerBlock...)
+			filtered = append(filtered, googleBlockEnd)
+		}
 	}
 
 	return strings.Join(filtered, "\n") + "\n"
 }
 
-func writeSSHConfig(enable, twofactor, skey, reqCerts bool) error {
-	sshConfig, err := os.ReadFile("/etc/ssh/sshd_config")
+func writeSSHConfig(path string, enable, twofactor, skey, reqCerts bool, info osinfo.OSInfo) error {
+	sshConfig, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	proposed := updateSSHConfig(string(sshConfig), enable, twofactor, skey, reqCerts)
+	proposed := updateSSHConfig(string(sshConfig), enable, twofactor, skey, reqCerts, info)
 	if proposed == string(sshConfig) {
 		return nil
 	}
-	return writeConfigFile("/etc/ssh/sshd_config", proposed)
+	return writeConfigFile(path, proposed)
 }
 
 func updateNSSwitchConfig(nsswitch string, enable bool) string {
@@ -519,10 +661,10 @@ func writeGroupConf(enable bool) error {
 }
 
 // Creates necessary OS Login directories if they don't exist.
-func createOSLoginDirs(ctx context.Context) error {
+func createOSLoginDirs(ctx context.Context, dirs []string) error {
 	restorecon, restoreconerr := exec.LookPath("restorecon")
 
-	for _, dir := range []string{"/var/google-sudoers.d", "/var/google-users.d"} {
+	for _, dir := range dirs {
 		err := os.Mkdir(dir, 0750)
 		if err != nil {
 			if os.IsExist(err) {
@@ -560,7 +702,7 @@ func createOSLoginSudoersFile() error {
 		}
 		return err
 	}
-	fmt.Fprintf(sudoFile, "#includedir /var/google-sudoers.d\n")
+	fmt.Fprintf(sudoFile, "#includedir %s\n", defaultGoogleSudoersDir)
 	return sudoFile.Close()
 }
 

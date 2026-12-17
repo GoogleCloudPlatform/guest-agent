@@ -15,16 +15,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/cfg"
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/events/sshtrustedca"
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/osinfo"
+	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/run"
 	"github.com/GoogleCloudPlatform/guest-agent/metadata"
 	"github.com/GoogleCloudPlatform/guest-agent/utils"
 	"github.com/google/go-cmp/cmp"
@@ -212,7 +215,7 @@ func TestUpdateSSHConfig(t *testing.T) {
 	authorizedPrincipalsUser := "AuthorizedPrincipalsCommandUser root"
 	trustedUserCAKeys := "TrustedUserCAKeys " + sshtrustedca.DefaultPipePath
 	twoFactorAuthMethods := "AuthenticationMethods publickey,keyboard-interactive"
-	includePerUserConfigs := "Include /var/google-users.d/*"
+	includePerUserConfigs := sourcePerUserConfigs
 	matchblock1 := `Match User sa_*`
 	matchblock2 := `       AuthenticationMethods publickey`
 
@@ -573,12 +576,823 @@ func TestUpdateSSHConfig(t *testing.T) {
 		want := strings.Join(tt.want, "\n") + "\n"
 		config.OSLogin.CertAuthentication = tt.cfgCert
 
-		if res := updateSSHConfig(contents, tt.enable, tt.twofactor, tt.skey, tt.reqCerts); res != want {
+		if res := updateSSHConfig(contents, tt.enable, tt.twofactor, tt.skey, tt.reqCerts, osinfo.OSInfo{OS: "debian", Version: osinfo.Ver{Major: 12}}); res != want {
 			t.Errorf("test %v\nwant:\n%v\ngot:\n%v\n", idx, want, res)
 		}
 	}
 
 	config.OSLogin.CertAuthentication = defaultCertAuthConfig
+}
+
+func TestSupportsSSHDInclude(t *testing.T) {
+	tests := []struct {
+		name string
+		info osinfo.OSInfo
+		want bool
+	}{
+		{
+			name: "ubuntu-16",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "16.04", Version: osinfo.Ver{Major: 16, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-18",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-14",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "14.04", Version: osinfo.Ver{Major: 14, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-19",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "19.10", Version: osinfo.Ver{Major: 19, Minor: 10, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-unknown-version",
+			info: osinfo.OSInfo{OS: "ubuntu"},
+			want: true,
+		},
+		{
+			name: "ubuntu-20",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "20.04", Version: osinfo.Ver{Major: 20, Minor: 4, Length: 2}},
+			want: true,
+		},
+		{
+			name: "ubuntu-22",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "22.04", Version: osinfo.Ver{Major: 22, Minor: 4, Length: 2}},
+			want: true,
+		},
+		{
+			name: "rhel-6",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "6.10", Version: osinfo.Ver{Major: 6, Minor: 10, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-7",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8-minorless",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: true,
+		},
+		{
+			name: "rhel-8.0",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.0", Version: osinfo.Ver{Major: 8, Minor: 0, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.1",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.1", Version: osinfo.Ver{Major: 8, Minor: 1, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.2",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.2", Version: osinfo.Ver{Major: 8, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.5",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.6",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "rhel-9",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "9.4", Version: osinfo.Ver{Major: 9, Minor: 4, Length: 2}},
+			want: true,
+		},
+		{
+			name: "rhel-unknown-version",
+			info: osinfo.OSInfo{OS: "rhel"},
+			want: true,
+		},
+		{
+			name: "centos-7",
+			info: osinfo.OSInfo{OS: "centos", VersionID: "7", Version: osinfo.Ver{Major: 7, Length: 1}},
+			want: false,
+		},
+		{
+			name: "centos-8-minorless",
+			info: osinfo.OSInfo{OS: "centos", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: true,
+		},
+		{
+			name: "centos-8.5",
+			info: osinfo.OSInfo{OS: "centos", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "centos-linux-8",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Linux 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: false,
+		},
+		{
+			name: "centos-linux-8-core",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Linux 8 (Core)", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: false,
+		},
+		{
+			name: "centos-stream-8",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Stream 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: true,
+		},
+		{
+			name: "ol-7",
+			info: osinfo.OSInfo{OS: "ol", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ol-8.5",
+			info: osinfo.OSInfo{OS: "ol", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ol-8.6",
+			info: osinfo.OSInfo{OS: "ol", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "scientific-7",
+			info: osinfo.OSInfo{OS: "scientific", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rocky-8.4",
+			info: osinfo.OSInfo{OS: "rocky", VersionID: "8.4", Version: osinfo.Ver{Major: 8, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rocky-8.6",
+			info: osinfo.OSInfo{OS: "rocky", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "almalinux-8.3",
+			info: osinfo.OSInfo{OS: "almalinux", VersionID: "8.3", Version: osinfo.Ver{Major: 8, Minor: 3, Length: 2}},
+			want: false,
+		},
+		{
+			name: "almalinux-8.6",
+			info: osinfo.OSInfo{OS: "almalinux", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "sles-11",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "11.4", Version: osinfo.Ver{Major: 11, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-12",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-sap-12",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-unknown-version",
+			info: osinfo.OSInfo{OS: "sles"},
+			want: true,
+		},
+		{
+			name: "sles-15-ga",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15", Version: osinfo.Ver{Major: 15, Length: 1}},
+			want: false,
+		},
+		{
+			name: "sles-15.2",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-15.3",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15.3", Version: osinfo.Ver{Major: 15, Minor: 3, Length: 2}},
+			want: true,
+		},
+		{
+			name: "sles-sap-15-ga",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "15", Version: osinfo.Ver{Major: 15, Length: 1}},
+			want: false,
+		},
+		{
+			name: "sles-sap-15.2",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-sap-15.3",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "15.3", Version: osinfo.Ver{Major: 15, Minor: 3, Length: 2}},
+			want: true,
+		},
+		{
+			name: "opensuse-13.2",
+			info: osinfo.OSInfo{OS: "opensuse", VersionID: "13.2", Version: osinfo.Ver{Major: 13, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "opensuse-leap-42.3",
+			info: osinfo.OSInfo{OS: "opensuse", VersionID: "42.3", Version: osinfo.Ver{Major: 42, Minor: 3, Length: 2}},
+			want: false,
+		},
+		{
+			name: "opensuse-unknown-version",
+			info: osinfo.OSInfo{OS: "opensuse"},
+			want: true,
+		},
+		{
+			name: "opensuse-leap-15.2",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "opensuse-leap-15.3",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "15.3", Version: osinfo.Ver{Major: 15, Minor: 3, Length: 2}},
+			want: true,
+		},
+		{
+			name: "opensuse-leap-16",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "16.0", Version: osinfo.Ver{Major: 16, Minor: 0, Length: 2}},
+			want: true,
+		},
+		{
+			name: "opensuse-leap-unknown-version",
+			info: osinfo.OSInfo{OS: "opensuse-leap"},
+			want: true,
+		},
+		{
+			name: "sles-16",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "16.0", Version: osinfo.Ver{Major: 16, Minor: 0, Length: 2}},
+			want: true,
+		},
+		{
+			name: "sle-micro-5",
+			info: osinfo.OSInfo{OS: "sle-micro", VersionID: "5.5", Version: osinfo.Ver{Major: 5, Minor: 5, Length: 2}},
+			want: true,
+		},
+		{
+			name: "debian-9",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "9", Version: osinfo.Ver{Major: 9, Length: 1}},
+			want: false,
+		},
+		{
+			name: "debian-10",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "10", Version: osinfo.Ver{Major: 10, Length: 1}},
+			want: false,
+		},
+		{
+			name: "debian-11",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "11", Version: osinfo.Ver{Major: 11, Length: 1}},
+			want: true,
+		},
+		{
+			name: "debian-unknown-version",
+			info: osinfo.OSInfo{OS: "debian"},
+			want: true,
+		},
+		{
+			name: "debian-12",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "12", Version: osinfo.Ver{Major: 12, Length: 1}},
+			want: true,
+		},
+		{
+			name: "empty-osinfo",
+			info: osinfo.OSInfo{},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supportsSSHDInclude(tc.info); got != tc.want {
+				t.Errorf("supportsSSHDInclude(%+v) = %t, want %t", tc.info, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOSVersionString(t *testing.T) {
+	tests := []struct {
+		name string
+		info osinfo.OSInfo
+		want string
+	}{
+		{
+			name: "prefers-version-id-with-zero-padding",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			want: "18.04",
+		},
+		{
+			name: "falls-back-to-version-string",
+			info: osinfo.OSInfo{OS: "ubuntu", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			want: "18.4",
+		},
+		{
+			name: "falls-back-to-major-only-version-string",
+			info: osinfo.OSInfo{OS: "debian", Version: osinfo.Ver{Major: 10, Length: 1}},
+			want: "10",
+		},
+		{
+			name: "empty-osinfo",
+			info: osinfo.OSInfo{},
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := osVersionString(tc.info); got != tc.want {
+				t.Errorf("osVersionString(%+v) = %q, want %q", tc.info, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateSSHConfigInclude(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	defaultCertAuthConfig := cfg.Get().OSLogin.CertAuthentication
+	t.Cleanup(func() {
+		cfg.Get().OSLogin.CertAuthentication = defaultCertAuthConfig
+	})
+	cfg.Get().OSLogin.CertAuthentication = true
+
+	authorizedKeysCommand := "AuthorizedKeysCommand /usr/bin/google_authorized_keys"
+	authorizedKeysUser := "AuthorizedKeysCommandUser root"
+	authorizedPrincipalsCommand := "AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k"
+	authorizedPrincipalsUser := "AuthorizedPrincipalsCommandUser root"
+	trustedUserCAKeys := "TrustedUserCAKeys " + sshtrustedca.DefaultPipePath
+	twoFactorAuthMethods := "AuthenticationMethods publickey,keyboard-interactive"
+	challengeResponseEnable := "ChallengeResponseAuthentication yes"
+	matchblock1 := `Match User sa_*`
+	matchblock2 := `       AuthenticationMethods publickey`
+
+	defaultContents := []string{"line1", "line2"}
+
+	tests := []struct {
+		name      string
+		info      osinfo.OSInfo
+		twofactor bool
+		contents  []string
+		want      []string
+	}{
+		{
+			name:     "debian-10-no-2fa",
+			info:     osinfo.OSInfo{OS: "debian", VersionID: "10", Version: osinfo.Ver{Major: 10, Length: 1}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "debian-11-no-2fa",
+			info:     osinfo.OSInfo{OS: "debian", VersionID: "11", Version: osinfo.Ver{Major: 11, Length: 1}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				sourcePerUserConfigs,
+				googleBlockEnd,
+			},
+		},
+		{
+			name:     "ubuntu-16.04-no-2fa",
+			info:     osinfo.OSInfo{OS: "ubuntu", VersionID: "16.04", Version: osinfo.Ver{Major: 16, Minor: 4, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "ubuntu-18.04-no-2fa",
+			info:     osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name: "ubuntu-18.04-strips-stale-include",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			contents: []string{
+				"line1",
+				"line2",
+				googleBlockStart,
+				sourcePerUserConfigs,
+				googleBlockEnd,
+			},
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:      "ubuntu-18.04-with-2fa",
+			info:      osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			twofactor: true,
+			contents:  defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				twoFactorAuthMethods,
+				challengeResponseEnable,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				matchblock1,
+				matchblock2,
+				googleBlockEnd,
+			},
+		},
+		{
+			name:     "ubuntu-20.04-no-2fa",
+			info:     osinfo.OSInfo{OS: "ubuntu", VersionID: "20.04", Version: osinfo.Ver{Major: 20, Minor: 4, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				sourcePerUserConfigs,
+				googleBlockEnd,
+			},
+		},
+		{
+			name:     "rhel-7-no-2fa",
+			info:     osinfo.OSInfo{OS: "rhel", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "rhel-8.5-no-2fa",
+			info:     osinfo.OSInfo{OS: "rhel", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "rhel-8.6-no-2fa",
+			info:     osinfo.OSInfo{OS: "rhel", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				sourcePerUserConfigs,
+				googleBlockEnd,
+			},
+		},
+		{
+			name:     "centos-linux-8-no-2fa",
+			info:     osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Linux 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "centos-stream-8-no-2fa",
+			info:     osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Stream 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				sourcePerUserConfigs,
+				googleBlockEnd,
+			},
+		},
+		{
+			name:     "sles-12-no-2fa",
+			info:     osinfo.OSInfo{OS: "sles", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:      "sles-sap-12-with-2fa",
+			info:      osinfo.OSInfo{OS: "sles_sap", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			twofactor: true,
+			contents:  defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				twoFactorAuthMethods,
+				challengeResponseEnable,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				matchblock1,
+				matchblock2,
+				googleBlockEnd,
+			},
+		},
+		{
+			name:     "sles-15.2-no-2fa",
+			info:     osinfo.OSInfo{OS: "sles", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "opensuse-leap-42.3-no-2fa",
+			info:     osinfo.OSInfo{OS: "opensuse", VersionID: "42.3", Version: osinfo.Ver{Major: 42, Minor: 3, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "opensuse-leap-15.2-no-2fa",
+			info:     osinfo.OSInfo{OS: "opensuse-leap", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+			},
+		},
+		{
+			name:     "sles-15.5-no-2fa",
+			info:     osinfo.OSInfo{OS: "sles", VersionID: "15.5", Version: osinfo.Ver{Major: 15, Minor: 5, Length: 2}},
+			contents: defaultContents,
+			want: []string{
+				googleBlockStart,
+				trustedUserCAKeys,
+				authorizedPrincipalsCommand,
+				authorizedPrincipalsUser,
+				authorizedKeysCommand,
+				authorizedKeysUser,
+				googleBlockEnd,
+				"line1",
+				"line2",
+				googleBlockStart,
+				sourcePerUserConfigs,
+				googleBlockEnd,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			contents := strings.Join(tc.contents, "\n") + "\n"
+			want := strings.Join(tc.want, "\n") + "\n"
+			got := updateSSHConfig(contents, true, tc.twofactor, false, false, tc.info)
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("updateSSHConfig(%q, true, %t, false, false, %+v) diff (-want +got):\n%s", contents, tc.twofactor, tc.info, diff)
+			}
+		})
+	}
+}
+
+type noopRunner struct{}
+
+func (noopRunner) Quiet(context.Context, string, ...string) error { return nil }
+func (noopRunner) WithOutput(context.Context, string, ...string) *run.Result {
+	return &run.Result{}
+}
+func (noopRunner) WithOutputTimeout(context.Context, time.Duration, string, ...string) *run.Result {
+	return &run.Result{}
+}
+func (noopRunner) WithCombinedOutput(context.Context, string, ...string) *run.Result {
+	return &run.Result{}
+}
+
+func TestWriteSSHConfigAndDirsUnsupportedInclude(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	defaultCertAuthConfig := cfg.Get().OSLogin.CertAuthentication
+	oldRunClient := run.Client
+	t.Cleanup(func() {
+		cfg.Get().OSLogin.CertAuthentication = defaultCertAuthConfig
+		run.Client = oldRunClient
+	})
+	cfg.Get().OSLogin.CertAuthentication = true
+	run.Client = noopRunner{}
+
+	temp := t.TempDir()
+	sshdPath := filepath.Join(temp, "sshd_config")
+	dirs := []string{
+		filepath.Join(temp, "google-sudoers.d"),
+		filepath.Join(temp, "google-users.d"),
+	}
+	if err := os.WriteFile(sshdPath, []byte("Port 22\n"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", sshdPath, err)
+	}
+
+	ubuntu1804 := osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}}
+
+	// Enable OS Login without 2FA: Include is omitted, existing config preserved.
+	if err := writeSSHConfig(sshdPath, true, false, false, false, ubuntu1804); err != nil {
+		t.Fatalf("writeSSHConfig(%q, enable) = %v, want nil", sshdPath, err)
+	}
+	gotEnabled, err := os.ReadFile(sshdPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", sshdPath, err)
+	}
+	wantEnabled := strings.Join([]string{
+		googleBlockStart,
+		"TrustedUserCAKeys " + sshtrustedca.DefaultPipePath,
+		"AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k",
+		"AuthorizedPrincipalsCommandUser root",
+		"AuthorizedKeysCommand /usr/bin/google_authorized_keys",
+		"AuthorizedKeysCommandUser root",
+		googleBlockEnd,
+		"Port 22",
+	}, "\n") + "\n"
+	if diff := cmp.Diff(wantEnabled, string(gotEnabled)); diff != "" {
+		t.Errorf("sshd_config after enable diff (-want +got):\n%s", diff)
+	}
+
+	// OS Login directories (including google-users.d) are still created.
+	if err := createOSLoginDirs(t.Context(), dirs); err != nil {
+		t.Fatalf("createOSLoginDirs(ctx, %v) = %v, want nil", dirs, err)
+	}
+	for _, dir := range dirs {
+		if !utils.FileExists(dir, utils.TypeDir) {
+			t.Errorf("createOSLoginDirs(ctx, %v) did not create dir %q", dirs, dir)
+		}
+	}
+
+	// Enable 2FA: Match User sa_* stays in the bottom block after Port 22 without Include.
+	if err := writeSSHConfig(sshdPath, true, true, false, false, ubuntu1804); err != nil {
+		t.Fatalf("writeSSHConfig(%q, enable+2fa) = %v, want nil", sshdPath, err)
+	}
+	got2FA, err := os.ReadFile(sshdPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) after 2FA failed: %v", sshdPath, err)
+	}
+	want2FA := strings.Join([]string{
+		googleBlockStart,
+		"TrustedUserCAKeys " + sshtrustedca.DefaultPipePath,
+		"AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k",
+		"AuthorizedPrincipalsCommandUser root",
+		"AuthorizedKeysCommand /usr/bin/google_authorized_keys",
+		"AuthorizedKeysCommandUser root",
+		"AuthenticationMethods publickey,keyboard-interactive",
+		"ChallengeResponseAuthentication yes",
+		googleBlockEnd,
+		"Port 22",
+		googleBlockStart,
+		"Match User sa_*",
+		"       AuthenticationMethods publickey",
+		googleBlockEnd,
+	}, "\n") + "\n"
+	if diff := cmp.Diff(want2FA, string(got2FA)); diff != "" {
+		t.Errorf("sshd_config after 2FA diff (-want +got):\n%s", diff)
+	}
+
+	// Disable OS Login: rolls back cleanly to original config.
+	if err := writeSSHConfig(sshdPath, false, false, false, false, ubuntu1804); err != nil {
+		t.Fatalf("writeSSHConfig(%q, disable) = %v, want nil", sshdPath, err)
+	}
+	gotDisabled, err := os.ReadFile(sshdPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) after disable failed: %v", sshdPath, err)
+	}
+	if diff := cmp.Diff("Port 22\n", string(gotDisabled)); diff != "" {
+		t.Errorf("sshd_config after disable diff (-want +got):\n%s", diff)
+	}
 }
 
 func TestUpdatePAMsshdPamless(t *testing.T) {
