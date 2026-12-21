@@ -47,6 +47,10 @@ const (
 	// defaultGoogleUsersDir stores per-user OS Login SSH configs.
 	defaultGoogleUsersDir = "/var/google-users.d"
 
+	// matchAllDirective closes any preceding Match block in sshd_config so
+	// appended directives apply unconditionally.
+	matchAllDirective = "Match all"
+
 	// sourcePerUserConfigs is the sshd_config directive including user configs.
 	sourcePerUserConfigs = "Include " + defaultGoogleUsersDir + "/*"
 
@@ -517,7 +521,9 @@ func updateSSHConfig(sshConfig string, enable, twofactor, skey, reqCerts bool, i
 		// /var/google-users.d and the exception for service accounts when 2FA is enabled.
 		var footerBlock []string
 		if supportsSSHDInclude(info) {
-			footerBlock = append(footerBlock, sourcePerUserConfigs)
+			// Close any preceding administrator Match block so the Include below
+			// is not conditionally scoped to it.
+			footerBlock = append(footerBlock, matchAllDirective, sourcePerUserConfigs)
 		} else {
 			// Intentionally omit Include on older OSes (Debian < 11, Ubuntu < 20.04,
 			// EL < 8.6 / CentOS Linux 8, SLES/openSUSE Leap < 15.3) whose OpenSSH
