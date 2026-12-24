@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -251,7 +252,7 @@ func TestCommandSpecFailure(t *testing.T) {
 
 	tests := []struct {
 		spec          CommandSpec
-		data          commandData
+		data          any
 		internalError error
 	}{
 		{
@@ -273,6 +274,21 @@ func TestCommandSpecFailure(t *testing.T) {
 			spec: CommandSpec{"echoxx {{.Data}}", "invalid data {{.Data}}"},
 			data: commandData{"foobar"},
 		},
+		{
+			spec:          CommandSpec{"echo {{.Data", "failed to echo {{.Data}}"},
+			data:          commandData{"foobar"},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			spec:          CommandSpec{"{{.Data}} arg", "failed to run"},
+			data:          commandData{""},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			spec:          CommandSpec{"echo {{.Missing}}", "failed to run"},
+			data:          map[string]string{},
+			internalError: ErrCommandTemplate,
+		},
 	}
 
 	for i, curr := range tests {
@@ -282,6 +298,56 @@ func TestCommandSpecFailure(t *testing.T) {
 				t.Errorf("RunQuiet(%+v) = %+v, want: %+v", curr.data, err, curr.internalError)
 			} else if err == nil {
 				t.Errorf("RunQuiet(%+v) = %+v, want: non-nil", curr.data, err)
+			}
+		})
+	}
+}
+
+func TestCommandFormat(t *testing.T) {
+	type commandData struct {
+		Data string
+	}
+
+	tests := []struct {
+		name string
+		cmd  string
+		data commandData
+		want []string
+	}{
+		{
+			name: "preserves_spaces_in_interpolated_value",
+			cmd:  "ip link delete {{.Data}}",
+			data: commandData{"eth0 dev --extra"},
+			want: []string{"ip", "link", "delete", "eth0 dev --extra"},
+		},
+		{
+			name: "spaces_inside_template_action",
+			cmd:  "echo {{ .Data }}",
+			data: commandData{"a b"},
+			want: []string{"echo", "a b"},
+		},
+		{
+			name: "prefix_and_braces_in_action",
+			cmd:  `echo key={{printf "a}}b"}} val={{.Data}}`,
+			data: commandData{"x y"},
+			want: []string{"echo", "key=a}}b", "val=x y"},
+		},
+		{
+			name: "rune_literals_and_comments",
+			cmd:  `echo {{/* " */}} {{printf "%c" '"'}} arg {{printf "%c" '"'}}`,
+			data: commandData{},
+			want: []string{"echo", `"`, "arg", `"`},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (CommandSpec{Command: tc.cmd}).commandFormat(tc.data)
+			if err != nil {
+				t.Fatalf("commandFormat(%q) = %v, want nil", tc.cmd, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("commandFormat(%q) = %#v, want %#v", tc.cmd, got, tc.want)
 			}
 		})
 	}
