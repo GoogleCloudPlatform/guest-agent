@@ -23,7 +23,10 @@ import (
 	"os/exec"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/guest-logging-go/logger"
 )
@@ -97,26 +100,100 @@ func (s CommandSet) RunQuiet(ctx context.Context, data any) error {
 	return nil
 }
 
+// splitCommandNodes partitions a parsed template's top-level AST nodes into
+// per-argument node slices by splitting only literal TextNodes on whitespace.
+// Splitting the parsed AST before execution avoids parser differentials with
+// text/template while keeping interpolated values containing spaces within a
+// single argument.
+func splitCommandNodes(root *parse.ListNode) [][]parse.Node {
+	var args [][]parse.Node
+	var cur []parse.Node
+
+	for _, node := range root.Nodes {
+		textNode, ok := node.(*parse.TextNode)
+		if !ok {
+			cur = append(cur, node)
+			continue
+		}
+		text := textNode.Text
+		for len(text) > 0 {
+			r, size := utf8.DecodeRune(text)
+			if unicode.IsSpace(r) {
+				if len(cur) > 0 {
+					args = append(args, cur)
+					cur = nil
+				}
+				text = text[size:]
+				continue
+			}
+			end := size
+			for end < len(text) {
+				r, sz := utf8.DecodeRune(text[end:])
+				if unicode.IsSpace(r) {
+					break
+				}
+				end += sz
+			}
+			cur = append(cur, &parse.TextNode{
+				NodeType: parse.NodeText,
+				Text:     text[:end],
+			})
+			text = text[end:]
+		}
+	}
+	if len(cur) > 0 {
+		args = append(args, cur)
+	}
+	return args
+}
+
 // commandFormat formats the CommandSpec's Command field. The data is passed in
 // to the template parsing and execution.
 func (c CommandSpec) commandFormat(data any) ([]string, error) {
-	if len(strings.Trim(c.Command, " ")) == 0 {
-		return nil, ErrCommandTemplate
-	}
-
-	tmpl, err := template.New("").Parse(c.Command)
+	tmpl, err := template.New("").Option("missingkey=error").Parse(c.Command)
 	if err != nil {
 		logger.Debugf("error parsing command format: %+v", err)
 		return nil, ErrCommandTemplate
 	}
 
-	var buffer bytes.Buffer
-	if err := tmpl.Execute(&buffer, data); err != nil {
-		logger.Debugf("error executing command format: %+v", err)
+	argNodes := splitCommandNodes(tmpl.Tree.Root)
+	if len(argNodes) == 0 {
 		return nil, ErrCommandTemplate
 	}
 
-	return strings.Split(buffer.String(), " "), nil
+	tokens := make([]string, len(argNodes))
+	var buffer bytes.Buffer
+	for i, nodes := range argNodes {
+		argTmpl, err := tmpl.Clone()
+		if err != nil {
+			logger.Debugf("error cloning command template: %+v", err)
+			return nil, ErrCommandTemplate
+		}
+		argTree := &parse.Tree{
+			Name: tmpl.Name(),
+			Root: &parse.ListNode{
+				NodeType: parse.NodeList,
+				Nodes:    nodes,
+			},
+		}
+		if _, err := argTmpl.AddParseTree(tmpl.Name(), argTree); err != nil {
+			logger.Debugf("error building argument template: %+v", err)
+			return nil, ErrCommandTemplate
+		}
+
+		buffer.Reset()
+		if err := argTmpl.Execute(&buffer, data); err != nil {
+			logger.Debugf("error executing command format: %+v", err)
+			return nil, ErrCommandTemplate
+		}
+		tokens[i] = buffer.String()
+	}
+
+	if strings.TrimSpace(tokens[0]) == "" {
+		return nil, ErrCommandTemplate
+	}
+
+	return tokens, nil
 }
 
 // errorFormat formats the CommandSpec's Error field. The data is passed in to the
