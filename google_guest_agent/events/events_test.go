@@ -359,7 +359,7 @@ func TestAddWatcherAfterRun(t *testing.T) {
 		if err := eventManager.AddWatcher(ctx, secondWatcher); err != nil {
 			t.Errorf("Failed to add a second watcher: %+v, expected success", err)
 		}
-		firstWatcher.shouldRenew = false
+		firstWatcher.setRenew(false)
 		return false
 	})
 
@@ -382,6 +382,21 @@ type genericWatcher struct {
 	watcherID   string
 	shouldRenew bool
 	wait        time.Duration
+
+	// mu guards shouldRenew, which is changed by subscriber callbacks while Run reads it.
+	mu sync.Mutex
+}
+
+func (gw *genericWatcher) setRenew(v bool) {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	gw.shouldRenew = v
+}
+
+func (gw *genericWatcher) renew() bool {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	return gw.shouldRenew
 }
 
 func (gw *genericWatcher) eventID() string {
@@ -400,7 +415,7 @@ func (gw *genericWatcher) Run(ctx context.Context, evType string) (bool, interfa
 	if gw.wait > 0 {
 		time.Sleep(gw.wait)
 	}
-	return gw.shouldRenew, nil, nil
+	return gw.renew(), nil, nil
 }
 
 func TestAddDefaultWatchers(t *testing.T) {
