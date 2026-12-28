@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/GoogleCloudPlatform/guest-agent/google_guest_agent/events/metadata"
 	"github.com/GoogleCloudPlatform/guest-logging-go/logger"
@@ -107,7 +108,7 @@ type watcherQueue struct {
 
 	// leaving is a flag that indicates no more job should be processed as we are done
 	// with all watchers and callbacks.
-	leaving bool
+	leaving atomic.Bool
 }
 
 // EventData wraps the data communicated from a Watcher to a Subscriber.
@@ -323,11 +324,11 @@ func (mngr *Manager) AddWatcher(ctx context.Context, watcher Watcher) error {
 
 func (mngr *Manager) runWatcher(ctx context.Context, watcher Watcher, evType string, removed chan bool) {
 	nCtx, cancel := context.WithCancel(ctx)
-	abort := false
+	var abort atomic.Bool
 	id := watcher.ID()
 
 	go func() {
-		abort = <-removed
+		abort.Store(<-removed)
 		logger.Debugf("Got a request to abort watcher(%s) for event: %s", id, evType)
 		cancel()
 	}()
@@ -340,9 +341,9 @@ func (mngr *Manager) runWatcher(ctx context.Context, watcher Watcher, evType str
 
 		logger.Debugf("Watcher(%s) returned event: %q, should renew?: %t", id, evType, renew)
 
-		if abort || mngr.queue.leaving {
+		if abort.Load() || mngr.queue.leaving.Load() {
 			logger.Debugf("Watcher(%s), either are aborting(%t) or leaving(%t), breaking renew cycle",
-				id, abort, mngr.queue.leaving)
+				id, abort.Load(), mngr.queue.leaving.Load())
 			break
 		}
 
@@ -356,7 +357,7 @@ func (mngr *Manager) runWatcher(ctx context.Context, watcher Watcher, evType str
 	}
 
 	logger.Debugf("watcher finishing: %s", evType)
-	if !abort {
+	if !abort.Load() {
 		removed <- true
 	}
 
@@ -391,12 +392,12 @@ func (mngr *Manager) Run(ctx context.Context) error {
 			select {
 			case <-done:
 				logger.Debugf("Got context's Done() signal, leaving.")
-				queue.leaving = true
+				queue.leaving.Store(true)
 				finishCallbackHandler <- true
 				return
 			case <-finishContextHandler:
 				logger.Debugf("Got context handler finish signal, leaving.")
-				queue.leaving = true
+				queue.leaving.Store(true)
 				return
 			}
 		}
@@ -464,7 +465,7 @@ func (mngr *Manager) Run(ctx context.Context) error {
 			doneStr := <-queue.watcherDone
 			len = queue.del(doneStr)
 			delete(mngr.removingWatcherEvents, doneStr)
-			if !queue.leaving && len == 0 {
+			if !queue.leaving.Load() && len == 0 {
 				logger.Debugf("All watchers are finished, signaling to leave.")
 				queue.finishContextHandler <- true
 				queue.finishCallbackHandler <- true
