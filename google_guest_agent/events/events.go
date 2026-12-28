@@ -464,7 +464,9 @@ func (mngr *Manager) Run(ctx context.Context) error {
 		for len := queue.length(); len > 0; {
 			doneStr := <-queue.watcherDone
 			len = queue.del(doneStr)
+			mngr.watchersMutex.Lock()
 			delete(mngr.removingWatcherEvents, doneStr)
+			mngr.watchersMutex.Unlock()
 			if !queue.leaving.Load() && len == 0 {
 				logger.Debugf("All watchers are finished, signaling to leave.")
 				queue.finishContextHandler <- true
