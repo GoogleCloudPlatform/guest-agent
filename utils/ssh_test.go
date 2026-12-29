@@ -15,9 +15,35 @@
 package utils
 
 import (
+	"crypto/rsa"
+	"encoding/base64"
 	"fmt"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
+
+func TestMakeRandRSAPubKey(t *testing.T) {
+	raw, err := base64.StdEncoding.DecodeString(MakeRandRSAPubKey(t))
+	if err != nil {
+		t.Fatalf("base64.StdEncoding.DecodeString() = %v, want nil", err)
+	}
+	pub, err := ssh.ParsePublicKey(raw)
+	if err != nil {
+		t.Fatalf("ssh.ParsePublicKey() = %v, want nil", err)
+	}
+	cryptoPub, ok := pub.(ssh.CryptoPublicKey)
+	if !ok {
+		t.Fatalf("parsed key %T does not implement ssh.CryptoPublicKey", pub)
+	}
+	rsaPub, ok := cryptoPub.CryptoPublicKey().(*rsa.PublicKey)
+	if !ok {
+		t.Fatalf("CryptoPublicKey() = %T, want *rsa.PublicKey", cryptoPub.CryptoPublicKey())
+	}
+	if got := rsaPub.N.BitLen(); got != 2048 {
+		t.Errorf("MakeRandRSAPubKey() bit length = %d, want 2048", got)
+	}
+}
 
 func TestGetUserKey(t *testing.T) {
 	pubKey := MakeRandRSAPubKey(t)
