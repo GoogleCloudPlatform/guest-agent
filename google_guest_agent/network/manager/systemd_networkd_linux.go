@@ -84,7 +84,7 @@ type systemdMatchConfig struct {
 // systemdLinkConfig contains the systemd-networkd's link configuration section.
 type systemdLinkConfig struct {
 	// MACAddress is the address to be set to the link.
-	MACAddress string
+	MACAddress string `ini:",omitempty"`
 
 	// MTUBytes is the systemd-networkd's Link's MTU configuration in bytes.
 	MTUBytes int
@@ -241,8 +241,13 @@ func (n *systemdNetworkd) SetupEthernetInterface(ctx context.Context, config *cf
 	// Create a network configuration file with default configurations for each network interface.
 	googleInterfaces, googleIpv6Interfaces := interfaceListsIpv4Ipv6(nics.EthernetInterfaces)
 
+	mtuMap, err := interfacesMTUMap(nics.EthernetInterfaces)
+	if err != nil {
+		return fmt.Errorf("error listing interface's MTU configuration: %w", err)
+	}
+
 	// Write the config files.
-	if err := n.writeEthernetConfig(googleInterfaces, googleIpv6Interfaces); err != nil {
+	if err := n.writeEthernetConfig(googleInterfaces, googleIpv6Interfaces, mtuMap); err != nil {
 		return fmt.Errorf("error writing network configs: %v", err)
 	}
 
@@ -504,8 +509,8 @@ func (sc systemdConfig) isGuestAgentManaged() bool {
 }
 
 // writeEthernetConfig writes the systemd config for all the provided interfaces in the
-// provided directory using the given priority.
-func (n *systemdNetworkd) writeEthernetConfig(interfaces, ipv6Interfaces []string) error {
+// provided directory using the given priority. mtuMap holds the MTU of each interface.
+func (n *systemdNetworkd) writeEthernetConfig(interfaces, ipv6Interfaces []string, mtuMap map[string]int) error {
 	for i, iface := range interfaces {
 		if !shouldManageInterface(i == 0) {
 			logger.Debugf("ManagePrimaryNIC is disabled, skipping systemdNetworkd writeEthernetConfig for %s", iface)
@@ -533,6 +538,12 @@ func (n *systemdNetworkd) writeEthernetConfig(interfaces, ipv6Interfaces []strin
 				DHCP:            dhcp,
 				DNSDefaultRoute: true,
 			},
+		}
+
+		// systemd-networkd ignores the MTU offered by DHCP unless UseMTU is set, so
+		// set the one from metadata.
+		if mtu := mtuMap[iface]; mtu != 0 {
+			data.Link = &systemdLinkConfig{MTUBytes: mtu}
 		}
 
 		// We are only interested on DHCP offered routes on the primary nic,

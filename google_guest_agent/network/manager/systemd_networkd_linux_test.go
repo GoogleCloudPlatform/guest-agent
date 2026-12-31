@@ -453,6 +453,12 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 		// expectedDHCP is the list of expected DHCP values.
 		expectedDHCP []string
 
+		// mtuMap is the MTU of each interface.
+		mtuMap map[string]int
+
+		// expectedMTU is the list of expected MTUBytes values, 0 for no [Link] section.
+		expectedMTU []int
+
 		// should manage primary nic interface.
 		managePrimary bool
 	}{
@@ -509,6 +515,20 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 			},
 			managePrimary: false,
 		},
+		{
+			name:           "multinic_mtu",
+			testInterfaces: []string{"iface0", "iface1", "iface2"},
+			wantInterfaces: []string{"iface0", "iface1", "iface2"},
+			expectedFiles: []string{
+				"1-iface0-google-guest-agent.network",
+				"1-iface1-google-guest-agent.network",
+				"1-iface2-google-guest-agent.network",
+			},
+			expectedDHCP:  []string{"ipv4", "ipv4", "ipv4"},
+			mtuMap:        map[string]int{"iface0": 1460, "iface1": 8896, "iface2": 0},
+			expectedMTU:   []int{1460, 8896, 0},
+			managePrimary: true,
+		},
 	}
 
 	for _, test := range tests {
@@ -516,7 +536,7 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 			cfg.Get().NetworkInterfaces.ManagePrimaryNIC = test.managePrimary
 			systemdTestSetup(t, systemdTestOpts{})
 
-			if err := mockSystemd.writeEthernetConfig(test.testInterfaces, test.testIpv6Interfaces); err != nil {
+			if err := mockSystemd.writeEthernetConfig(test.testInterfaces, test.testIpv6Interfaces, test.mtuMap); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
@@ -568,6 +588,21 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 						Actual: %s`, file.Name(), test.expectedDHCP[i], sections.Network.DHCP)
 				}
 
+				// Check the link's MTU, and that no empty MACAddress is written with it.
+				wantMTU := 0
+				if test.expectedMTU != nil {
+					wantMTU = test.expectedMTU[i]
+				}
+				if got, want := config.Section("Link").HasKey("MTUBytes"), wantMTU != 0; got != want {
+					t.Errorf("%s has MTUBytes: %t, want %t", file.Name(), got, want)
+				}
+				if got := config.Section("Link").Key("MTUBytes").MustInt(0); got != wantMTU {
+					t.Errorf("%s has MTUBytes = %d, want %d", file.Name(), got, wantMTU)
+				}
+				if config.Section("Link").HasKey("MACAddress") {
+					t.Errorf("%s has MACAddress set", file.Name())
+				}
+
 				// For non-primary interfaces, check DNSDefaultRoute field.
 				if i != 0 {
 					if sections.Network.DNSDefaultRoute {
@@ -578,6 +613,43 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 			// Cleanup.
 			systemdTestTearDown(t)
 		})
+	}
+}
+
+// TestSetupVlanInterfaceKeepsParentMTU tests that adding a vlan to its parent's
+// .network file keeps the parent's MTU.
+func TestSetupVlanInterfaceKeepsParentMTU(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed unexpectedly with error: %v", err)
+	}
+	cfg.Get().NetworkInterfaces.ManagePrimaryNIC = true
+	systemdTestSetup(t, systemdTestOpts{})
+	t.Cleanup(func() { systemdTestTearDown(t) })
+
+	impl := &systemdNetworkd{configDir: t.TempDir(), priority: 1}
+	if err := impl.writeEthernetConfig([]string{"iface0"}, nil, map[string]int{"iface0": 8896}); err != nil {
+		t.Fatalf("writeEthernetConfig() failed unexpectedly with error: %v", err)
+	}
+
+	nics := &Interfaces{VlanInterfaces: map[string]VlanInterface{
+		"iface0-22": {
+			VlanInterface:     metadata.VlanInterface{Mac: "foobar", Vlan: 22, MTU: 1460},
+			ParentInterfaceID: "iface0",
+		},
+	}}
+	if err := impl.SetupVlanInterface(context.Background(), nil, nics); err != nil {
+		t.Fatalf("SetupVlanInterface() failed unexpectedly with error: %v", err)
+	}
+
+	parent := new(systemdConfig)
+	if err := readIniFile(impl.networkFile("iface0"), parent); err != nil {
+		t.Fatalf("readIniFile() failed unexpectedly with error: %v", err)
+	}
+	if !slices.Contains(parent.Network.VLANS, "gcp.iface0.22") {
+		t.Errorf("parent VLANs = %v, want gcp.iface0.22", parent.Network.VLANS)
+	}
+	if parent.Link == nil || parent.Link.MTUBytes != 8896 {
+		t.Errorf("parent [Link] = %+v, want MTUBytes 8896", parent.Link)
 	}
 }
 
